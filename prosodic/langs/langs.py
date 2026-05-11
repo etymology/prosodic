@@ -493,7 +493,7 @@ For more information on espeak: http://espeak.sourceforge.net
 
 def get_espeak_env(
     path_or_paths=ESPEAK_PATHS,
-    lib_fns={"libespeak.dylib", "libespeak.so", "libespeak-ng.dll"},
+    lib_fns={"libespeak.dylib", "libespeak.so", "libespeak-ng.so", "libespeak-ng.dll"},
 ):
     stored = os.environ.get("PATH_ESPEAK") or os.environ.get(
         "PHONEMIZER_ESPEAK_LIBRARY"

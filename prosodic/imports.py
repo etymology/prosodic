@@ -100,6 +100,7 @@ ESPEAK_PATHS = [
     "/opt/homebrew/Cellar/espeak/",
     "/usr/lib/espeak/",
     "/usr/lib/x86_64-linux-gnu/",
+    "/usr/lib/aarch64-linux-gnu/",
     "/usr/lib/",
     "/usr/local/lib/",
     "C:\\Program Files\\eSpeak NG\\libespeak-ng.dll",
