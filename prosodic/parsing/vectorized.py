@@ -1,127 +1,154 @@
 """Vectorized metrical parser using numpy for batch constraint evaluation."""
 
+import time
 import numpy as np
 from collections import defaultdict
+from contextlib import contextmanager
 from ..imports import *
 
 
-def parse_batch_from_df(syll_df, meter, line_col='line_num'):
+@contextmanager
+def _time_into(timings, key):
+    """Accumulate elapsed seconds into timings[key]. No-op if timings is None."""
+    if timings is None:
+        yield
+        return
+    t0 = time.perf_counter()
+    try:
+        yield
+    finally:
+        timings[key] = timings.get(key, 0.0) + (time.perf_counter() - t0)
+
+
+def parse_batch_from_df(syll_df, meter, line_col='line_num', timings=None):
     """Parse all lines from a syllable DataFrame without constructing Entity objects.
 
     Groups lines by syllable count, evaluates constraints in batch,
     returns results keyed by line number.
+
+    If ``timings`` is a dict, accumulates per-substep elapsed seconds under
+    keys: ``feature_extract``, ``line_group``, ``ambig_build``,
+    ``nsylls_group``, ``scansion_enum``, ``scansion_encode``,
+    ``constraint_eval``, ``bounding``, ``parselist_build``, ``ambig_eval``,
+    ``ambig_pick``, ``total``.
     """
     from .parselists import ParseList
     from ..texts.syll_df import SyllData
 
-    # extract all non-punc rows as numpy arrays (single pass)
-    non_punc_mask = syll_df['is_punc'].values == 0
-    non_punc_idx = np.where(non_punc_mask)[0]
+    t_total_start = time.perf_counter() if timings is not None else None
 
-    all_ipa = syll_df['syll_ipa'].values
-    all_txt = syll_df['syll_text'].values
-    all_stressed = syll_df['is_stressed'].values
-    all_heavy = syll_df['is_heavy'].values
-    all_strong = syll_df['is_strong'].values
-    all_weak = syll_df['is_weak'].values
-    all_wnum = syll_df['word_num'].values
-    all_func = syll_df['is_functionword'].values
-    all_line = syll_df[line_col].values
-    all_form = syll_df['form_idx'].values
-    all_nforms = syll_df['num_forms'].values
-    has_phrasal = 'phrasal_stress' in syll_df.columns and syll_df['phrasal_stress'].notna().any()
-    if has_phrasal:
-        # fill NaN with 0 for vectorized ops
-        all_phrasal = syll_df['phrasal_stress'].fillna(0).values.astype(np.int32)
-    else:
-        all_phrasal = np.zeros(len(syll_df), dtype=np.int32)
+    with _time_into(timings, "feature_extract"):
+        # extract all non-punc rows as numpy arrays (single pass)
+        non_punc_mask = syll_df['is_punc'].values == 0
+        non_punc_idx = np.where(non_punc_mask)[0]
 
-    # subset arrays for non-punc rows
-    np_line = all_line[non_punc_idx]
-    np_form = all_form[non_punc_idx]
-    np_wnum = all_wnum[non_punc_idx]
-    np_nforms = all_nforms[non_punc_idx]
+        all_ipa = syll_df['syll_ipa'].values
+        all_txt = syll_df['syll_text'].values
+        all_stressed = syll_df['is_stressed'].values
+        all_heavy = syll_df['is_heavy'].values
+        all_strong = syll_df['is_strong'].values
+        all_weak = syll_df['is_weak'].values
+        all_wnum = syll_df['word_num'].values
+        all_func = syll_df['is_functionword'].values
+        all_line = syll_df[line_col].values
+        all_form = syll_df['form_idx'].values
+        all_nforms = syll_df['num_forms'].values
+        has_phrasal = 'phrasal_stress' in syll_df.columns and syll_df['phrasal_stress'].notna().any()
+        if has_phrasal:
+            # fill NaN with 0 for vectorized ops
+            all_phrasal = syll_df['phrasal_stress'].fillna(0).values.astype(np.int32)
+        else:
+            all_phrasal = np.zeros(len(syll_df), dtype=np.int32)
 
-    # --- Build form 0 data per line (fast numpy grouping) ---
-    form0_mask = np_form == 0
-    f0_idx = non_punc_idx[form0_mask]
-    f0_line = np_line[form0_mask]
+        # subset arrays for non-punc rows
+        np_line = all_line[non_punc_idx]
+        np_form = all_form[non_punc_idx]
+        np_wnum = all_wnum[non_punc_idx]
+        np_nforms = all_nforms[non_punc_idx]
 
-    # group form0 by line
-    f0_sort = np.argsort(f0_line, kind='stable')
-    f0_line_s = f0_line[f0_sort]
-    f0_idx_s = f0_idx[f0_sort]
-    f0_breaks = np.where(np.diff(f0_line_s, prepend=f0_line_s[0]-1) != 0)[0]
-    f0_breaks = np.append(f0_breaks, len(f0_line_s))
+    with _time_into(timings, "line_group"):
+        # --- Build form 0 data per line (fast numpy grouping) ---
+        form0_mask = np_form == 0
+        f0_idx = non_punc_idx[form0_mask]
+        f0_line = np_line[form0_mask]
 
-    # line_data: line_num -> (feats, sylls, has_ambig, form_variants)
-    # form_variants: list of row-index arrays for each form combination
-    line_data = {}
+        # group form0 by line
+        f0_sort = np.argsort(f0_line, kind='stable')
+        f0_line_s = f0_line[f0_sort]
+        f0_idx_s = f0_idx[f0_sort]
+        f0_breaks = np.where(np.diff(f0_line_s, prepend=f0_line_s[0]-1) != 0)[0]
+        f0_breaks = np.append(f0_breaks, len(f0_line_s))
 
-    for i in range(len(f0_breaks) - 1):
-        ln = int(f0_line_s[f0_breaks[i]])
-        rows = f0_idx_s[f0_breaks[i]:f0_breaks[i+1]]
-        n = len(rows)
-        if n < 2:
-            continue
+        # line_data: line_num -> (feats, sylls, has_ambig, form_variants)
+        # form_variants: list of row-index arrays for each form combination
+        line_data = {}
 
-        sylls = [
-            SyllData(ipa=all_ipa[r], txt=all_txt[r],
-                     is_stressed=bool(all_stressed[r]), is_heavy=bool(all_heavy[r]),
-                     is_strong=bool(all_strong[r]), is_weak=bool(all_weak[r]))
-            for r in rows
-        ]
-        feats = {
-            "sylls": sylls,
-            "stressed": all_stressed[rows].astype(bool),
-            "heavy": all_heavy[rows].astype(bool),
-            "strong": all_strong[rows].astype(np.int8),
-            "weak": all_weak[rows].astype(np.int8),
-            "word_ids": all_wnum[rows].astype(np.int32),
-            "func_word": all_func[rows].astype(bool),
-            "phrasal_stress": all_phrasal[rows].astype(np.int32),
-        }
+        for i in range(len(f0_breaks) - 1):
+            ln = int(f0_line_s[f0_breaks[i]])
+            rows = f0_idx_s[f0_breaks[i]:f0_breaks[i+1]]
+            n = len(rows)
+            if n < 2:
+                continue
 
-        # check if any word in this line has multiple forms
-        line_np_mask = np_line == ln
-        has_ambig = bool(meter.resolve_optionality and (np_nforms[line_np_mask] > 1).any())
-        line_data[ln] = (feats, sylls, has_ambig, rows)
+            sylls = [
+                SyllData(ipa=all_ipa[r], txt=all_txt[r],
+                         is_stressed=bool(all_stressed[r]), is_heavy=bool(all_heavy[r]),
+                         is_strong=bool(all_strong[r]), is_weak=bool(all_weak[r]))
+                for r in rows
+            ]
+            feats = {
+                "sylls": sylls,
+                "stressed": all_stressed[rows].astype(bool),
+                "heavy": all_heavy[rows].astype(bool),
+                "strong": all_strong[rows].astype(np.int8),
+                "weak": all_weak[rows].astype(np.int8),
+                "word_ids": all_wnum[rows].astype(np.int32),
+                "func_word": all_func[rows].astype(bool),
+                "phrasal_stress": all_phrasal[rows].astype(np.int32),
+            }
 
-    # --- Pre-build ambiguous form variants using numpy ---
-    ambig_form_variants = {}  # line_num -> list of row-index arrays
-    for ln, (feats, sylls, has_ambig, f0_rows) in line_data.items():
-        if not has_ambig:
-            continue
-        line_mask = np_line == ln
-        line_rows = non_punc_idx[line_mask]
-        line_wn = np_wnum[line_mask]
-        line_fi = np_form[line_mask]
-        max_fi = int(line_fi.max())
-        forms = [f0_rows]  # form 0 already computed
-        for fi in range(1, max_fi + 1):
-            selected = []
-            for wn in np.unique(line_wn):
-                wmask = line_wn == wn
-                wrows = line_rows[wmask]
-                wfi = line_fi[wmask]
-                if fi in wfi:
-                    selected.append(wrows[wfi == fi])
-                else:
-                    selected.append(wrows[wfi == 0])
-            forms.append(np.concatenate(selected))
-        ambig_form_variants[ln] = forms
+            # check if any word in this line has multiple forms
+            line_np_mask = np_line == ln
+            has_ambig = bool(meter.resolve_optionality and (np_nforms[line_np_mask] > 1).any())
+            line_data[ln] = (feats, sylls, has_ambig, rows)
 
-    # --- Group by nsylls and process ---
-    nsyll_groups = defaultdict(list)
-    results = {}
-    oversized = []
-    for ln, (feats, sylls, has_ambig, _) in line_data.items():
-        nsylls = len(feats["stressed"])
-        if nsylls > MAX_SYLL_IN_PARSE_UNIT:
-            oversized.append((ln, nsylls))
-            results[ln] = ParseList([], parse_unit=meter.parse_unit)
-            continue
-        nsyll_groups[nsylls].append(ln)
+    with _time_into(timings, "ambig_build"):
+        # --- Pre-build ambiguous form variants using numpy ---
+        ambig_form_variants = {}  # line_num -> list of row-index arrays
+        for ln, (feats, sylls, has_ambig, f0_rows) in line_data.items():
+            if not has_ambig:
+                continue
+            line_mask = np_line == ln
+            line_rows = non_punc_idx[line_mask]
+            line_wn = np_wnum[line_mask]
+            line_fi = np_form[line_mask]
+            max_fi = int(line_fi.max())
+            forms = [f0_rows]  # form 0 already computed
+            for fi in range(1, max_fi + 1):
+                selected = []
+                for wn in np.unique(line_wn):
+                    wmask = line_wn == wn
+                    wrows = line_rows[wmask]
+                    wfi = line_fi[wmask]
+                    if fi in wfi:
+                        selected.append(wrows[wfi == fi])
+                    else:
+                        selected.append(wrows[wfi == 0])
+                forms.append(np.concatenate(selected))
+            ambig_form_variants[ln] = forms
+
+    with _time_into(timings, "nsylls_group"):
+        # --- Group by nsylls and process ---
+        nsyll_groups = defaultdict(list)
+        results = {}
+        oversized = []
+        for ln, (feats, sylls, has_ambig, _) in line_data.items():
+            nsylls = len(feats["stressed"])
+            if nsylls > MAX_SYLL_IN_PARSE_UNIT:
+                oversized.append((ln, nsylls))
+                results[ln] = ParseList([], parse_unit=meter.parse_unit)
+                continue
+            nsyll_groups[nsylls].append(ln)
     if oversized:
         unit_name = line_col.split('_')[0]
         tail = "; falling back to linepart parsing" if unit_name == 'line' else ""
@@ -135,13 +162,15 @@ def parse_batch_from_df(syll_df, meter, line_col='line_num'):
     constraint_names = list(meter.constraints.keys())
 
     for nsylls, line_nums in nsyll_groups.items():
-        scansions = meter.get_possible_scansions(nsylls)
+        with _time_into(timings, "scansion_enum"):
+            scansions = meter.get_possible_scansions(nsylls)
         if not scansions:
             for ln in line_nums:
                 results[ln] = ParseList([], parse_unit=meter.parse_unit)
             continue
 
-        meter_vals, position_ids, position_sizes = encode_scansions(scansions, nsylls)
+        with _time_into(timings, "scansion_encode"):
+            meter_vals, position_ids, position_sizes = encode_scansions(scansions, nsylls)
 
         simple_lines = [ln for ln in line_nums if not line_data[ln][2]]
         ambig_lines = [ln for ln in line_nums if line_data[ln][2]]
@@ -150,24 +179,27 @@ def parse_batch_from_df(syll_df, meter, line_col='line_num'):
         # batch simple lines: evaluate ALL constraints in one vectorized call
         if simple_lines:
             feats_list = [line_data[ln][0] for ln in simple_lines]
-            all_viols_4d, ci = evaluate_constraints_batch(
-                feats_list, meter_vals, position_ids, position_sizes, constraint_names
-            )
+            with _time_into(timings, "constraint_eval"):
+                all_viols_4d, ci = evaluate_constraints_batch(
+                    feats_list, meter_vals, position_ids, position_sizes, constraint_names
+                )
             constraint_index = ci
             # all_viols_4d is (L, S, N, C) — sum over N for bounding
-            all_viol_sums = all_viols_4d.sum(axis=2)  # (L, S, C)
-            unbounded_masks = compute_bounding_batch(all_viol_sums)
+            with _time_into(timings, "bounding"):
+                all_viol_sums = all_viols_4d.sum(axis=2)  # (L, S, C)
+                unbounded_masks = compute_bounding_batch(all_viol_sums)
 
-            for i, ln in enumerate(simple_lines):
-                pl = LazyParseList(
-                    None, meter, scansions, all_viols_4d[i], constraint_index,
-                    unbounded_masks[i], line_data[ln][1], parse_unit=meter.parse_unit,
-                    syll_row_idx=line_data[ln][3],
-                    meter_vals=meter_vals, position_ids=position_ids,
-                    position_sizes=position_sizes,
-                )
-                pl._unit_num = int(ln)
-                results[ln] = pl
+            with _time_into(timings, "parselist_build"):
+                for i, ln in enumerate(simple_lines):
+                    pl = LazyParseList(
+                        None, meter, scansions, all_viols_4d[i], constraint_index,
+                        unbounded_masks[i], line_data[ln][1], parse_unit=meter.parse_unit,
+                        syll_row_idx=line_data[ln][3],
+                        meter_vals=meter_vals, position_ids=position_ids,
+                        position_sizes=position_sizes,
+                    )
+                    pl._unit_num = int(ln)
+                    results[ln] = pl
 
         # handle ambiguous lines: batch constraint eval, then batch bounding
         if ambig_lines:
@@ -178,40 +210,43 @@ def parse_batch_from_df(syll_df, meter, line_col='line_num'):
 
             # collect same-nsylls and diff-nsylls form variants
             same_feats_list = []
-            for ln in ambig_lines:
-                form_variants = ambig_form_variants[ln]
-                for fi, rows in enumerate(form_variants):
-                    wnsylls = len(rows)
-                    if wnsylls < 2:
-                        continue
-                    feats = {
-                        "stressed": all_stressed[rows].astype(bool),
-                        "heavy": all_heavy[rows].astype(bool),
-                        "strong": all_strong[rows].astype(np.int8),
-                        "weak": all_weak[rows].astype(np.int8),
-                        "word_ids": all_wnum[rows].astype(np.int32),
-                        "func_word": all_func[rows].astype(bool),
-                        "phrasal_stress": all_phrasal[rows].astype(np.int32),
-                    }
-                    if wnsylls == nsylls:
-                        same_feats_list.append(feats)
-                        same_nsylls_meta.append((ln, fi, rows))
-                    else:
-                        diff_nsylls_items.append((ln, fi, rows, feats, wnsylls))
-                    if not meter.resolve_optionality:
-                        break
+            with _time_into(timings, "ambig_eval"):
+                for ln in ambig_lines:
+                    form_variants = ambig_form_variants[ln]
+                    for fi, rows in enumerate(form_variants):
+                        wnsylls = len(rows)
+                        if wnsylls < 2:
+                            continue
+                        feats = {
+                            "stressed": all_stressed[rows].astype(bool),
+                            "heavy": all_heavy[rows].astype(bool),
+                            "strong": all_strong[rows].astype(np.int8),
+                            "weak": all_weak[rows].astype(np.int8),
+                            "word_ids": all_wnum[rows].astype(np.int32),
+                            "func_word": all_func[rows].astype(bool),
+                            "phrasal_stress": all_phrasal[rows].astype(np.int32),
+                        }
+                        if wnsylls == nsylls:
+                            same_feats_list.append(feats)
+                            same_nsylls_meta.append((ln, fi, rows))
+                        else:
+                            diff_nsylls_items.append((ln, fi, rows, feats, wnsylls))
+                        if not meter.resolve_optionality:
+                            break
 
             # Phase 2: batch eval + bounding for same-nsylls ambig forms
             ambig_unbounded = {}
             if same_feats_list:
-                ambig_viols_4d, ci = evaluate_constraints_batch(
-                    same_feats_list, meter_vals, position_ids, position_sizes, constraint_names
-                )
+                with _time_into(timings, "constraint_eval"):
+                    ambig_viols_4d, ci = evaluate_constraints_batch(
+                        same_feats_list, meter_vals, position_ids, position_sizes, constraint_names
+                    )
                 if constraint_index is None:
                     constraint_index = ci
                 same_nsylls_viols = [ambig_viols_4d[i] for i in range(len(same_feats_list))]
-                ambig_viol_sums = ambig_viols_4d.sum(axis=2)  # (L, S, C)
-                ambig_masks = compute_bounding_batch(ambig_viol_sums)
+                with _time_into(timings, "bounding"):
+                    ambig_viol_sums = ambig_viols_4d.sum(axis=2)  # (L, S, C)
+                    ambig_masks = compute_bounding_batch(ambig_viol_sums)
                 for i in range(len(same_feats_list)):
                     ambig_unbounded[i] = ambig_masks[i]
 
@@ -223,69 +258,76 @@ def parse_batch_from_df(syll_df, meter, line_col='line_num'):
 
             diff_results = {}
             for dns, items in diff_by_nsylls.items():
-                wscans = meter.get_possible_scansions(dns)
+                with _time_into(timings, "scansion_enum"):
+                    wscans = meter.get_possible_scansions(dns)
                 if not wscans:
                     continue
-                wmv, wpi, wps = encode_scansions(wscans, dns)
+                with _time_into(timings, "scansion_encode"):
+                    wmv, wpi, wps = encode_scansions(wscans, dns)
                 d_feats = [item[3] for item in items]
-                d_viols_4d, ci2 = evaluate_constraints_batch(
-                    d_feats, wmv, wpi, wps, constraint_names
-                )
-                d_viol_sums = d_viols_4d.sum(axis=2)
-                d_masks = compute_bounding_batch(d_viol_sums)
+                with _time_into(timings, "constraint_eval"):
+                    d_viols_4d, ci2 = evaluate_constraints_batch(
+                        d_feats, wmv, wpi, wps, constraint_names
+                    )
+                with _time_into(timings, "bounding"):
+                    d_viol_sums = d_viols_4d.sum(axis=2)
+                    d_masks = compute_bounding_batch(d_viol_sums)
                 for i, item in enumerate(items):
                     diff_results[id(item)] = (d_viols_4d[i], d_masks[i], wscans,
                                               wmv, wpi, wps)
 
-            # Phase 4: pick best form per ambig line
-            # ln -> [(viols, unbounded, scansions, rows, mv, pi, ps)]
-            line_candidates = defaultdict(list)
+            with _time_into(timings, "ambig_pick"):
+                # Phase 4: pick best form per ambig line
+                # ln -> [(viols, unbounded, scansions, rows, mv, pi, ps)]
+                line_candidates = defaultdict(list)
 
-            for i, (ln, fi, rows) in enumerate(same_nsylls_meta):
-                line_candidates[ln].append((
-                    same_nsylls_viols[i], ambig_unbounded[i], scansions, rows,
-                    meter_vals, position_ids, position_sizes,
-                ))
+                for i, (ln, fi, rows) in enumerate(same_nsylls_meta):
+                    line_candidates[ln].append((
+                        same_nsylls_viols[i], ambig_unbounded[i], scansions, rows,
+                        meter_vals, position_ids, position_sizes,
+                    ))
 
-            for item in diff_nsylls_items:
-                ln, fi, rows, feats, wnsylls = item
-                if id(item) in diff_results:
-                    v, unb, ws, mv, pi_, ps = diff_results[id(item)]
-                    line_candidates[ln].append((v, unb, ws, rows, mv, pi_, ps))
+                for item in diff_nsylls_items:
+                    ln, fi, rows, feats, wnsylls = item
+                    if id(item) in diff_results:
+                        v, unb, ws, mv, pi_, ps = diff_results[id(item)]
+                        line_candidates[ln].append((v, unb, ws, rows, mv, pi_, ps))
 
-            constraint_weights = meter.constraints
-            weight_arr = np.array([constraint_weights.get(c, 1) for c in constraint_names])
+                constraint_weights = meter.constraints
+                weight_arr = np.array([constraint_weights.get(c, 1) for c in constraint_names])
 
-            for ln in ambig_lines:
-                candidates = line_candidates.get(ln, [])
-                best_result = None
-                best_score = float('inf')
-                for viols, unbounded_mask, cand_scansions, rows, mv, pi_, ps in candidates:
-                    unb_idx = np.where(unbounded_mask)[0]
-                    if len(unb_idx) == 0:
-                        continue
-                    scores = (viols.sum(axis=1) * weight_arr[None, :]).sum(axis=1)
-                    unb_scores = scores[unb_idx]
-                    ms = float(unb_scores.min())
-                    if ms < best_score:
-                        best_score = ms
-                        sylls = [
-                            SyllData(ipa=all_ipa[r], txt=all_txt[r],
-                                     is_stressed=bool(all_stressed[r]), is_heavy=bool(all_heavy[r]),
-                                     is_strong=bool(all_strong[r]), is_weak=bool(all_weak[r]))
-                            for r in rows
-                        ]
-                        ci_use = constraint_index if constraint_index is not None else {c: i for i, c in enumerate(constraint_names)}
-                        best_result = LazyParseList(
-                            None, meter, cand_scansions, viols, ci_use,
-                            unbounded_mask, sylls, parse_unit=meter.parse_unit,
-                            syll_row_idx=rows,
-                            meter_vals=mv, position_ids=pi_, position_sizes=ps,
-                        )
-                pl = best_result if best_result else ParseList([], parse_unit=meter.parse_unit)
-                pl._unit_num = int(ln)
-                results[ln] = pl
+                for ln in ambig_lines:
+                    candidates = line_candidates.get(ln, [])
+                    best_result = None
+                    best_score = float('inf')
+                    for viols, unbounded_mask, cand_scansions, rows, mv, pi_, ps in candidates:
+                        unb_idx = np.where(unbounded_mask)[0]
+                        if len(unb_idx) == 0:
+                            continue
+                        scores = (viols.sum(axis=1) * weight_arr[None, :]).sum(axis=1)
+                        unb_scores = scores[unb_idx]
+                        ms = float(unb_scores.min())
+                        if ms < best_score:
+                            best_score = ms
+                            sylls = [
+                                SyllData(ipa=all_ipa[r], txt=all_txt[r],
+                                         is_stressed=bool(all_stressed[r]), is_heavy=bool(all_heavy[r]),
+                                         is_strong=bool(all_strong[r]), is_weak=bool(all_weak[r]))
+                                for r in rows
+                            ]
+                            ci_use = constraint_index if constraint_index is not None else {c: i for i, c in enumerate(constraint_names)}
+                            best_result = LazyParseList(
+                                None, meter, cand_scansions, viols, ci_use,
+                                unbounded_mask, sylls, parse_unit=meter.parse_unit,
+                                syll_row_idx=rows,
+                                meter_vals=mv, position_ids=pi_, position_sizes=ps,
+                            )
+                    pl = best_result if best_result else ParseList([], parse_unit=meter.parse_unit)
+                    pl._unit_num = int(ln)
+                    results[ln] = pl
 
+    if timings is not None and t_total_start is not None:
+        timings["total"] = timings.get("total", 0.0) + (time.perf_counter() - t_total_start)
     return results
 
 
@@ -820,6 +862,110 @@ def _bound_viol_sums(v):
     return _compute_bounding_numpy(v)
 
 
+_BOUNDING_TARGET_BYTES = 64_000_000  # ~64 MB per pairwise temp tensor
+_PARETO_MIN_S = 100                  # min scansions per line for Pareto sweep to win
+
+
+def _safe_int8(viol_sums):
+    """Downcast viol_sums to int8 (values are bounded by N≈18, safely within range)."""
+    if viol_sums.dtype == np.int8:
+        return viol_sums
+    return viol_sums.astype(np.int8, copy=False)
+
+
+def _bounding_chunk_size(S, C, target_bytes=_BOUNDING_TARGET_BYTES):
+    """Pick L-chunk size so that the (chunk, S, S, C) int8 tensor stays under target_bytes."""
+    per_line = max(1, S * S * C)
+    return max(1, target_bytes // per_line)
+
+
+def _pareto_bounded_numpy(viol_sums):
+    """Per-line Pareto-frontier sweep. O(S·F·C) per line where F is frontier size.
+
+    Sorts scansions by total violation count ascending. Walks in that order
+    maintaining a frontier of accepted scansions; a candidate joins the
+    frontier iff no earlier accepted scansion strictly dominates it. Because
+    any dominator must have total ≤ candidate's total, only earlier-in-sort
+    scansions need to be checked.
+
+    Faster than brute pairwise when F ≪ S (the typical case: ~20 unbounded
+    out of 100-1000+ scansions).
+    """
+    L, S, C = viol_sums.shape
+    out = np.zeros((L, S), dtype=bool)
+    totals = viol_sums.sum(axis=2, dtype=np.int16)  # (L, S)
+    for l in range(L):
+        v = viol_sums[l]                              # (S, C)
+        order = np.argsort(totals[l], kind='stable')  # ascending total
+        frontier = np.empty((S, C), dtype=v.dtype)    # preallocate
+        kept_mask = np.zeros(S, dtype=bool)
+        F = 0
+        for k in order:
+            cand = v[k]                               # (C,)
+            if F > 0:
+                fv = frontier[:F]                     # (F, C)
+                # dominator: componentwise <= cand AND strictly < on some c
+                le_all = (fv <= cand).all(axis=1)
+                if le_all.any():
+                    # only check strict-less among those that pass le_all
+                    if ((fv[le_all] < cand).any(axis=1)).any():
+                        continue
+            frontier[F] = cand
+            kept_mask[k] = True
+            F += 1
+        out[l] = kept_mask
+    return out
+
+
+def _pairwise_bounded(viol_sums):
+    """Harmonic bounding, chunked over L. Dispatches Pareto sweep / brute pairwise.
+
+    viol_sums: (L, S, C) int8. Returns (L, S) bool.
+
+    For S above a threshold the Pareto sweep wins; below it the brute (L,S,S,C)
+    pairwise is faster because numpy bool reductions are very cheap on small
+    tensors. Threshold determined empirically.
+    """
+    L, S, C = viol_sums.shape
+    if L == 0:
+        return np.zeros((0, S), dtype=bool)
+
+    device = get_device()
+    # On CPU and large S, the Pareto sweep beats brute pairwise because
+    # F (frontier size) stays small (~O(log S) typical) while brute is S².
+    # On GPU the brute kernel is launched in one shot — keep it.
+    if device is None and S >= _PARETO_MIN_S:
+        return _pareto_bounded_numpy(viol_sums)
+
+    chunk = _bounding_chunk_size(S, C)
+    out = np.empty((L, S), dtype=bool)
+    for start in range(0, L, chunk):
+        end = min(start + chunk, L)
+        sub = viol_sums[start:end]
+        if device is not None:
+            out[start:end] = _compute_bounding_batch_torch(sub, device)
+        else:
+            out[start:end] = _compute_bounding_batch_numpy(sub)
+    return out
+
+
+def _dedup_and_bound(viol_sums):
+    """Bound unique rows of viol_sums, then scatter the result back to all lines.
+
+    Many lines in a corpus produce identical (S, C) violation matrices; we
+    pay the O(S²·C) pairwise cost once per unique row instead of once per line.
+    """
+    L, S, C = viol_sums.shape
+    if L == 0:
+        return np.zeros((0, S), dtype=bool)
+    flat = viol_sums.reshape(L, S * C)
+    unique_flat, inverse = np.unique(flat, axis=0, return_inverse=True)
+    inverse = inverse.reshape(L)  # numpy >=2 returns (L, 1); flatten
+    unique_vs = unique_flat.reshape(unique_flat.shape[0], S, C)
+    unique_result = _pairwise_bounded(unique_vs)
+    return unique_result[inverse]
+
+
 def compute_bounding_batch(viol_sums):
     """Batch bounding for multiple lines at once.
 
@@ -833,8 +979,11 @@ def compute_bounding_batch(viol_sums):
     if S <= 1:
         return np.ones((L, S), dtype=bool)
 
+    # cast once: viol_sums values are bounded by N (~18), safe in int8 range
+    viol_sums = _safe_int8(viol_sums)
+
     # fast path: lines with a perfect (all-zero) scansion
-    totals = viol_sums.sum(axis=2)  # (L, S)
+    totals = viol_sums.sum(axis=2, dtype=np.int16)  # (L, S), bounded by N·C
     has_perfect = (totals == 0).any(axis=1)  # (L,) bool
 
     if has_perfect.all():
@@ -842,11 +991,7 @@ def compute_bounding_batch(viol_sums):
         return totals == 0
 
     if not has_perfect.any():
-        # no shortcuts possible, full pairwise
-        device = get_device()
-        if device is not None:
-            return _compute_bounding_batch_torch(viol_sums, device)
-        return _compute_bounding_batch_numpy(viol_sums)
+        return _dedup_and_bound(viol_sums)
 
     # mixed: shortcut some lines, full pairwise for others
     result = np.zeros((L, S), dtype=bool)
@@ -855,16 +1000,11 @@ def compute_bounding_batch(viol_sums):
     perfect_idx = np.where(has_perfect)[0]
     result[perfect_idx] = (totals[perfect_idx] == 0)
 
-    # non-perfect lines: full pairwise bounding
+    # non-perfect lines: dedup + chunked pairwise bounding
     nonperfect_idx = np.where(~has_perfect)[0]
     if len(nonperfect_idx) > 0:
         sub = viol_sums[nonperfect_idx]
-        device = get_device()
-        if device is not None:
-            sub_result = _compute_bounding_batch_torch(sub, device)
-        else:
-            sub_result = _compute_bounding_batch_numpy(sub)
-        result[nonperfect_idx] = sub_result
+        result[nonperfect_idx] = _dedup_and_bound(sub)
 
     return result
 

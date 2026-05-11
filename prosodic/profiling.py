@@ -100,6 +100,12 @@ def run_benchmarks(sonnet_path=SONNET_PATH, repeat=1):
         repeat=repeat,
     )
     results.append({"step": "parse_cpu", "time": elapsed_parse_cpu, "lines": n_lines})
+
+    # --- Parse (CPU) sub-step breakdown ---
+    cpu_breakdown = {}
+    parse_batch_from_df(text._syll_df, meter, timings=cpu_breakdown)
+    results.append({"step": "parse_cpu_breakdown", "time": cpu_breakdown.get("total", 0),
+                    "lines": n_lines, "breakdown": cpu_breakdown})
     vpmod._torch_device = orig_device
 
     # --- Parse (GPU) ---
@@ -109,6 +115,12 @@ def run_benchmarks(sonnet_path=SONNET_PATH, repeat=1):
             repeat=repeat,
         )
         results.append({"step": "parse_gpu", "time": elapsed_parse_gpu, "lines": n_lines})
+
+        # --- Parse (GPU) sub-step breakdown ---
+        gpu_breakdown = {}
+        parse_batch_from_df(text._syll_df, meter, timings=gpu_breakdown)
+        results.append({"step": "parse_gpu_breakdown", "time": gpu_breakdown.get("total", 0),
+                        "lines": n_lines, "breakdown": gpu_breakdown})
 
     # --- Entity construction ---
     text._children_built = False
@@ -183,6 +195,44 @@ def format_markdown(results, meta):
         "|---|---|---|---|",
         *rows,
     ]
+
+    # Sub-step breakdown for parse phase
+    SUBSTEP_ORDER = [
+        "feature_extract", "line_group", "ambig_build", "nsylls_group",
+        "scansion_enum", "scansion_encode",
+        "constraint_eval", "bounding",
+        "parselist_build", "ambig_eval", "ambig_pick",
+    ]
+    cpu_bd = next((d.get("breakdown") for d in results if d["step"] == "parse_cpu_breakdown"), None)
+    gpu_bd = next((d.get("breakdown") for d in results if d["step"] == "parse_gpu_breakdown"), None)
+    if cpu_bd or gpu_bd:
+        cpu_total = (cpu_bd or {}).get("total", 0.0)
+        gpu_total = (gpu_bd or {}).get("total", 0.0)
+        lines.append("\n### Parse sub-step breakdown\n")
+        header_cols = ["Sub-step"]
+        if cpu_bd:
+            header_cols += ["CPU (s)", "CPU %"]
+        if gpu_bd:
+            header_cols += ["GPU (s)", "GPU %"]
+        lines.append("| " + " | ".join(header_cols) + " |")
+        lines.append("|" + "|".join(["---"] * len(header_cols)) + "|")
+        for key in SUBSTEP_ORDER:
+            cells = [key]
+            if cpu_bd:
+                v = cpu_bd.get(key, 0.0)
+                pct = (v / cpu_total * 100) if cpu_total > 0 else 0
+                cells += [f"{v*1000:.1f} ms", f"{pct:.1f}%"]
+            if gpu_bd:
+                v = gpu_bd.get(key, 0.0)
+                pct = (v / gpu_total * 100) if gpu_total > 0 else 0
+                cells += [f"{v*1000:.1f} ms", f"{pct:.1f}%"]
+            lines.append("| " + " | ".join(cells) + " |")
+        totals = ["**total**"]
+        if cpu_bd:
+            totals += [f"**{cpu_total*1000:.1f} ms**", "**100%**"]
+        if gpu_bd:
+            totals += [f"**{gpu_total*1000:.1f} ms**", "**100%**"]
+        lines.append("| " + " | ".join(totals) + " |")
 
     return "\n".join(lines)
 
