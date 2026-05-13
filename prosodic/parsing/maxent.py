@@ -167,10 +167,18 @@ class MaxEntTrainer:
         # first pass: collect raw data and find max syllable count for zone naming
         raw_entries = []
         max_nsylls = 0
+        n_skipped = 0
         line_nums = sorted(results.keys())
         for i, ln in enumerate(line_nums):
             lpl = results[ln]
             line_text = line_texts[i]
+
+            # Oversized lines (>MAX_SYLL_IN_PARSE_UNIT) and lines with <2 sylls
+            # are returned by parse_batch_from_df as empty ParseLists, not
+            # LazyParseLists — skip them rather than crashing on missing attrs.
+            if not hasattr(lpl, "_all_viols"):
+                n_skipped += 1
+                continue
 
             if self._base_constraint_names is None:
                 self._base_constraint_names = list(lpl._constraint_names)
@@ -180,6 +188,12 @@ class MaxEntTrainer:
                 max_nsylls = nsylls
 
             raw_entries.append((line_text, lpl))
+
+        if self._base_constraint_names is None:
+            raise RuntimeError(
+                f"No parseable lines (all {n_skipped} skipped — likely too long "
+                f"or too short for the parser)."
+            )
 
         # set up zone-expanded constraint names using max syllable count
         self._constraint_names = self._make_zone_names(

@@ -133,7 +133,8 @@ class Line(WordTokenList):
         Returns:
             int: The number of syllables.
         """
-        return len(self.syllables)
+        sylls = self.syllables
+        return len(sylls) if sylls is not None else 0
 
     @cache
     def rime_distance(self, line: 'Line', max_dist=RHYME_MAX_DIST) -> float:
