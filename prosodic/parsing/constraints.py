@@ -281,12 +281,57 @@ def s_demoted(mpos):
     return [getattr(slot.unit, 'phrasal_stress', 0) <= -2 for slot in mpos.slots]
 
 
-# === Line-scope constraints (not used in vectorized parsing) ===
+# === Line-scope constraints ===
+# Line-scope constraints depend only on the scansion, not on the line's
+# features. Their vectorized lambdas place the per-scansion violation on the
+# last syllable index so that summing over N (in bounding/scoring) yields the
+# per-parse violation count. _build_single_parse skips line-scope constraints
+# when filling slot.viold, since they're applied separately to parse.parse_viold.
 
-@constraint(desc="Ensure the parse has exactly 5 peaks", scope="line")
+def _pentameter_vectorized(f):
+    pos = f["position_ids"]                # (S, N)
+    is_strong = f["is_strong_pos"]
+    if is_strong.ndim == 3:
+        is_strong = is_strong[0]            # (S, N)
+    L, S, N = f["L"], f["S"], f["N"]
+    first_in_pos = np.zeros_like(pos, dtype=bool)
+    first_in_pos[:, 0] = True
+    if N > 1:
+        first_in_pos[:, 1:] = pos[:, 1:] != pos[:, :-1]
+    num_peaks = (first_in_pos & is_strong).sum(axis=1)  # (S,)
+    viol = (num_peaks != 5).astype(np.int8)
+    out = np.zeros((L, S, N), dtype=np.int8)
+    if N > 0:
+        out[:, :, N - 1] = viol[None, :]
+    return out
+
+
+@constraint(
+    desc="Ensure the parse has exactly 5 peaks",
+    scope="line",
+    vectorized=_pentameter_vectorized,
+)
 def pentameter(parse):
     return parse.num_peaks != 5
 
-@constraint(desc="Ensure the parse is iambic", scope="line")
+
+def _iambic_vectorized(f):
+    is_strong = f["is_strong_pos"]
+    if is_strong.ndim == 3:
+        is_strong = is_strong[0]            # (S, N)
+    L, S, N = f["L"], f["S"], f["N"]
+    # iambic = first position weak. violation if first position is strong.
+    viol = is_strong[:, 0].astype(np.int8) if N > 0 else np.zeros(S, dtype=np.int8)
+    out = np.zeros((L, S, N), dtype=np.int8)
+    if N > 0:
+        out[:, :, N - 1] = viol[None, :]
+    return out
+
+
+@constraint(
+    desc="Ensure the parse is iambic",
+    scope="line",
+    vectorized=_iambic_vectorized,
+)
 def iambic(parse):
     return not parse.meter_str.startswith('-+')

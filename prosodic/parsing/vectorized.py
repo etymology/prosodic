@@ -637,6 +637,8 @@ def evaluate_constraints(features, meter_vals, position_ids, position_sizes, con
         viols: (S, N, C) int8 — violation matrix
         constraint_index: dict mapping constraint name to index in C dimension
     """
+    from .constraint_utils import get_all_constraints
+
     S, N = meter_vals.shape
     C = len(constraint_names)
     viols = np.zeros((S, N, C), dtype=np.int8)
@@ -651,6 +653,27 @@ def evaluate_constraints(features, meter_vals, position_ids, position_sizes, con
 
     is_strong_pos = meter_vals
     is_weak_pos = ~meter_vals
+
+    phrasal_stress_arr = features.get("phrasal_stress")
+    if phrasal_stress_arr is None:
+        phrasal_stress_arr = np.zeros(N, dtype=np.int32)
+    batch_features = {
+        "stressed": features["stressed"][None, None, :],
+        "heavy": features["heavy"][None, None, :],
+        "strong": features["strong"][None, None, :],
+        "weak": features["weak"][None, None, :],
+        "func_word": features["func_word"][None, None, :],
+        "word_ids": features["word_ids"][None, None, :],
+        "phrasal_stress": phrasal_stress_arr[None, None, :],
+        "has_phrasal": bool(np.any(phrasal_stress_arr != 0)),
+        "word_ids_raw": features["word_ids"][None, :],
+        "is_strong_pos": meter_vals[None, :, :],
+        "is_weak_pos": (~meter_vals)[None, :, :],
+        "position_ids": position_ids,
+        "position_sizes": position_sizes,
+        "L": 1, "S": S, "N": N,
+    }
+    all_constraints = get_all_constraints()
 
     for cname in constraint_names:
         ci = constraint_index[cname]
@@ -670,6 +693,10 @@ def evaluate_constraints(features, meter_vals, position_ids, position_sizes, con
         elif cname == "unres_across":
             _eval_unres_across(viols, ci, position_ids, position_sizes,
                                 word_ids, func_word, is_strong_pos, S, N)
+        else:
+            cfunc = all_constraints.get(cname)
+            if cfunc is not None and cfunc.vectorized is not None:
+                viols[:, :, ci] = cfunc.vectorized(batch_features)[0]
 
     return viols, constraint_index
 
@@ -1292,11 +1319,22 @@ def _build_single_parse(idx, scansion, viols, constraint_index, constraint_names
     from .parses import Parse
     from .positions import ParsePosition, ParsePositionList
     from .slots import ParseSlot
+    from .constraint_utils import get_all_constraints
 
     nsylls = len(sylls)
     wordforms = wordtokens.wordforms if wordtokens is not None else None
     constraint_weights = meter.constraints
     parse_constraint_funcs = meter.parse_constraint_funcs
+
+    # Line-scope constraints contribute a per-scansion violation pre-baked into
+    # `viols` (used for bounding/scoring) but conceptually belong to the parse,
+    # not to a slot — skip them when filling slot.viold to avoid double-counting
+    # against the parse_constraint_funcs loop below.
+    all_funcs = get_all_constraints()
+    line_scope_names = {
+        cn for cn in constraint_names
+        if cn in all_funcs and all_funcs[cn].scope == "line"
+    }
 
     syll_idx = 0
     positions = []
@@ -1330,6 +1368,8 @@ def _build_single_parse(idx, scansion, viols, constraint_index, constraint_names
             slot.children = []
             slot_viold = {}
             for cname in constraint_names:
+                if cname in line_scope_names:
+                    continue
                 v = int(viols[idx, syll_idx, constraint_index[cname]])
                 if v:
                     slot_viold[cname] = v
