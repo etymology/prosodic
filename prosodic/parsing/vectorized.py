@@ -7,6 +7,24 @@ from contextlib import contextmanager
 from ..imports import *
 
 
+# Target peak bytes per (chunk_size, S, N, C) int8 allocation in
+# parse_batch_from_df. ~64 MB keeps the worst-case nsylls=18 (S≈8362) tensor
+# manageable while leaving a 10-line-per-chunk floor for vectorization.
+_PARSE_CHUNK_TARGET_BYTES = 64 * 1024 * 1024
+
+
+def _pick_chunk_size(S: int, N: int, C: int,
+                     target_bytes: int = _PARSE_CHUNK_TARGET_BYTES,
+                     floor: int = 16) -> int:
+    """Adaptive chunk size for the (L, S, N, C) eval tensor.
+
+    Bigger groups → smaller chunks so peak transient memory stays bounded.
+    Floor keeps small-S groups from collapsing to tiny chunks (kills vectorization).
+    """
+    per_line = max(1, S * N * C)
+    return max(floor, target_bytes // per_line)
+
+
 @contextmanager
 def _time_into(timings, key):
     """Accumulate elapsed seconds into timings[key]. No-op if timings is None."""
@@ -176,30 +194,42 @@ def parse_batch_from_df(syll_df, meter, line_col='line_num', timings=None):
         ambig_lines = [ln for ln in line_nums if line_data[ln][2]]
         constraint_index = None
 
-        # batch simple lines: evaluate ALL constraints in one vectorized call
+        # batch simple lines, chunked: avoid materialising one (L, S, N, C) int8
+        # tensor for the whole nsylls group — for long lines (S ≈ 8000+) that
+        # single allocation can be hundreds of MB. After each chunk the local
+        # tensor goes out of scope; LazyParseList holds copies (not views) so
+        # the buffer is actually reclaimed.
         if simple_lines:
-            feats_list = [line_data[ln][0] for ln in simple_lines]
-            with _time_into(timings, "constraint_eval"):
-                all_viols_4d, ci = evaluate_constraints_batch(
-                    feats_list, meter_vals, position_ids, position_sizes, constraint_names
-                )
-            constraint_index = ci
-            # all_viols_4d is (L, S, N, C) — sum over N for bounding
-            with _time_into(timings, "bounding"):
-                all_viol_sums = all_viols_4d.sum(axis=2)  # (L, S, C)
-                unbounded_masks = compute_bounding_batch(all_viol_sums)
-
-            with _time_into(timings, "parselist_build"):
-                for i, ln in enumerate(simple_lines):
-                    pl = LazyParseList(
-                        None, meter, scansions, all_viols_4d[i], constraint_index,
-                        unbounded_masks[i], line_data[ln][1], parse_unit=meter.parse_unit,
-                        syll_row_idx=line_data[ln][3],
-                        meter_vals=meter_vals, position_ids=position_ids,
-                        position_sizes=position_sizes,
+            chunk_size = _pick_chunk_size(meter_vals.shape[0], meter_vals.shape[1],
+                                          len(constraint_names))
+            for cstart in range(0, len(simple_lines), chunk_size):
+                chunk = simple_lines[cstart:cstart + chunk_size]
+                feats_list = [line_data[ln][0] for ln in chunk]
+                with _time_into(timings, "constraint_eval"):
+                    chunk_viols_4d, ci = evaluate_constraints_batch(
+                        feats_list, meter_vals, position_ids, position_sizes, constraint_names
                     )
-                    pl._unit_num = int(ln)
-                    results[ln] = pl
+                if constraint_index is None:
+                    constraint_index = ci
+                # chunk_viols_4d is (L_c, S, N, C) — sum over N for bounding
+                with _time_into(timings, "bounding"):
+                    chunk_viol_sums = chunk_viols_4d.sum(axis=2)  # (L_c, S, C)
+                    chunk_unbounded = compute_bounding_batch(chunk_viol_sums)
+
+                with _time_into(timings, "parselist_build"):
+                    for i, ln in enumerate(chunk):
+                        pl = LazyParseList(
+                            None, meter, scansions, chunk_viols_4d[i], constraint_index,
+                            chunk_unbounded[i], line_data[ln][1], parse_unit=meter.parse_unit,
+                            syll_row_idx=line_data[ln][3],
+                            meter_vals=meter_vals, position_ids=position_ids,
+                            position_sizes=position_sizes,
+                        )
+                        pl._unit_num = int(ln)
+                        results[ln] = pl
+                # explicit drop so the next iteration starts with the chunk
+                # tensor freed (CPython refcounts handle it, but be defensive).
+                del chunk_viols_4d, chunk_viol_sums, chunk_unbounded, feats_list
 
         # handle ambiguous lines: batch constraint eval, then batch bounding
         if ambig_lines:
@@ -329,6 +359,37 @@ def parse_batch_from_df(syll_df, meter, line_col='line_num', timings=None):
     if timings is not None and t_total_start is not None:
         timings["total"] = timings.get("total", 0.0) + (time.perf_counter() - t_total_start)
     return results
+
+
+def parse_iter_from_df(syll_df, meter, line_col='line_num', batch_lines=500,
+                       timings=None):
+    """Stream-parse a syllable DataFrame, yielding (line_num, parse_list) per line.
+
+    Use this instead of :func:`parse_batch_from_df` when the corpus is large
+    enough that holding every parse simultaneously would exhaust memory.
+    The caller iterates and processes each parse; once a line's parse goes
+    out of scope its (S, N, C) violation tensor is reclaimed immediately.
+
+    Internally splits ``syll_df`` into chunks of ``batch_lines`` distinct
+    ``line_col`` values and calls :func:`parse_batch_from_df` per chunk,
+    discarding each chunk's results dict before yielding the next chunk.
+    A larger ``batch_lines`` improves vectorisation throughput; smaller
+    keeps peak memory tighter.
+    """
+    if line_col not in syll_df.columns:
+        return
+    line_nums_arr = syll_df[line_col].dropna().unique()
+    line_nums = sorted(int(x) for x in line_nums_arr)
+    for start in range(0, len(line_nums), batch_lines):
+        chunk_lns = line_nums[start:start + batch_lines]
+        chunk_df = syll_df[syll_df[line_col].isin(chunk_lns)]
+        if len(chunk_df) == 0:
+            continue
+        chunk_results = parse_batch_from_df(chunk_df, meter, line_col=line_col,
+                                            timings=timings)
+        for ln in sorted(chunk_results.keys()):
+            yield ln, chunk_results[ln]
+        chunk_results.clear()
 
 
 def parse_batch(parse_units, meter, syll_df=None):
@@ -1093,10 +1154,14 @@ class LazyParseList:
         self.parse_unit = parse_unit
         self.parent = wordtokens
 
-        # store ALL scansions with their bounded status
-        self._all_scansions = list(scansions)
-        self._all_viols = viols  # (S, N, C)
-        self._unbounded_mask = unbounded_mask  # (S,) bool
+        # store ALL scansions with their bounded status. The viols/mask come in
+        # as views into the per-nsylls (L, S, N, C) batch tensor; copy them so
+        # the parent buffer can be reclaimed after the batch is built (otherwise
+        # one live LazyParseList pins the entire group's tensor — multi-GB on
+        # large corpora).
+        self._all_scansions = scansions if isinstance(scansions, list) else list(scansions)
+        self._all_viols = np.array(viols, copy=True)  # (S, N, C)
+        self._unbounded_mask = np.array(unbounded_mask, copy=True)  # (S,) bool
         self._constraint_index = constraint_index
         self._constraint_names = list(constraint_index.keys())
         self._sylls = sylls
