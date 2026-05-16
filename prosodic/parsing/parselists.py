@@ -1,6 +1,17 @@
-from typing import List, Dict, Any, Optional, Union
-from ..imports import *
-from .utils import *
+import itertools
+from collections import Counter
+from functools import lru_cache as cache, cached_property
+from typing import Any, Dict, List, Optional, Union
+
+import pandas as pd
+from hashstash import log
+from tqdm import tqdm
+
+from ..ents import EntityList
+from ..sents import SentenceList, SentPartList
+from ..texts import LineList, LinePartList, StanzaList
+from ..utils import setindex, to_html, unique
+from .utils import Bounding
 
 
 class ParseList(EntityList):

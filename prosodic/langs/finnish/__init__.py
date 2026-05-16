@@ -1,2 +1,3 @@
-from .. import *
-from .finnish import *
+from .finnish import Finnish, FinnishLanguage
+
+__all__ = ["Finnish", "FinnishLanguage"]

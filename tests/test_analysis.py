@@ -10,7 +10,7 @@ import sys
 import pytest
 
 sys.path.append(os.path.dirname(os.path.dirname(__file__)))
-from prosodic.imports import *  # noqa: F401,F403,E402
+from prosodic.imports import TextModel  # noqa: E402
 from prosodic.analysis import (  # noqa: E402
     classify_meter_type,
     compute_rhyme_ids,

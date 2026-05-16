@@ -1,4 +1,11 @@
-from . import *
+from functools import lru_cache as cache, total_ordering
+from typing import List, Optional, Union
+
+import numpy as np
+
+from ..ents import Entity, EntityList
+from ..imports import RHYME_MAX_DIST, SYLL_SEP
+from ..utils import hashstr, unique_list
 
 
 class WordForm(Entity):

@@ -10,7 +10,9 @@ import shutil
 import tempfile
 
 sys.path.append(os.path.dirname(os.path.dirname(__file__)))
-from prosodic.imports import *
+import pandas as pd
+
+from prosodic.imports import TextModel, disable_caching
 
 disable_caching()
 

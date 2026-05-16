@@ -1,10 +1,20 @@
-from typing import List, Tuple, Dict, Any, Iterator, Optional, Union
-from ..imports import *
-from .constraints import *
-from .constraint_utils import *
-from ..texts import TextModel, Line, Stanza
+from functools import cached_property
+from typing import Any, Dict, Iterator, List, Literal, Optional, Tuple, Union
+
+from hashstash import encode_hash, log, serialize
+
+from ..ents import Entity
+from ..imports import (
+    DEFAULT_CONSTRAINTS,
+    DEFAULT_LANG,
+    METER_MAX_S,
+    METER_MAX_W,
+    METER_RESOLVE_OPTIONALITY,
+)
+from ..texts import Line, Stanza, TextModel
+from .constraint_utils import get_constraints, parse_constraint_weights
 from .parselists import ParseList
-from .utils import *
+from .utils import get_possible_scansions
 
 NUM_GOING = 0
 DEFAULT_METER_KWARGS = dict(

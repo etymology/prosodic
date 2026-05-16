@@ -1,6 +1,6 @@
 import os, sys
 sys.path.append(os.path.dirname(os.path.dirname(__file__)))
-from prosodic import *
+from prosodic import Meter, Parse, TextModel
 
 def test_w_peak():
     p = Parse("poisons", "-+", constraints=['w_peak'])

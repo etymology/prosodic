@@ -1,4 +1,7 @@
-from ...imports import *
+import os
+from functools import lru_cache as cache
+
+from ...imports import PATH_DICTS
 from ..langs import LanguageModel, get_sylls_ll
 from .finnish_annotator import make_annotation
 

@@ -1,5 +1,14 @@
 # coding=utf-8
-from .finnish_functions import *
+from .finnish_functions import (
+    CLUSTER_LENGTHS,
+    DIPHTHONGS,
+    SYLLABLE_SEPARATOR,
+    is_cluster,
+    is_consonant,
+    is_diphthong,
+    is_long,
+    is_vowel,
+)
 
 # -*- coding: utf-8 -*-
 

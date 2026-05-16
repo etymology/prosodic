@@ -22,7 +22,9 @@ Usage:
 
 import numpy as np
 import pandas as pd
-from ..imports import *
+from hashstash import log
+
+from ..imports import DEFAULT_LANG
 from .vectorized import parse_batch_from_df
 
 

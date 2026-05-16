@@ -1,4 +1,7 @@
-from ..imports import *
+from functools import cached_property
+
+from ..ents import EntityList
+from ..utils import niceindex
 
 class SentenceGrid(EntityList):
     @classmethod

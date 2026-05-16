@@ -1,4 +1,11 @@
-from . import *
+from typing import List, Optional
+
+import numpy as np
+from hashstash import log
+
+from ..ents import Entity, EntityList
+from ..imports import DEFAULT_LANG
+from .wordform import WordForm
 
 
 class WordType(Entity):
@@ -83,6 +90,7 @@ class WordType(Entity):
 
     @property
     def wtoken(self) -> "WordToken":
+        from .wordtoken import WordToken
         return WordToken(self.txt, lang=self.lang, children=self.children)
 
     @property

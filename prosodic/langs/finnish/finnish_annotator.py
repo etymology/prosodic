@@ -1,5 +1,5 @@
 # coding=utf-8
-from .finnish_functions import *
+from .finnish_functions import Stress, split_syllable
 from .finnish_syllables import initialize_presyllabified, make_syllables
 from .finnish_weight import make_weights
 from .finnish_sonority import make_sonorities

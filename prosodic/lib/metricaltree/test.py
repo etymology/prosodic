@@ -1,5 +1,5 @@
-from .metricaltree import *
-from .deptree import *
+from .deptree import DependencyTreeParser
+from .metricaltree import DATE, MetricalTreeParser
 
 def test_parser():
     parser = DependencyTreeParser(model_path='Stanford Library/stanford-parser-full-%s/edu/stanford/nlp/models/lexparser/englishPCFG.ser.gz' % DATE)

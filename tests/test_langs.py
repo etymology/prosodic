@@ -1,7 +1,21 @@
 import os,sys; sys.path.append(os.path.dirname(os.path.dirname(__file__)))
-from prosodic.imports import *
-from prosodic.langs.finnish import *
-from prosodic.langs.english import *
+from tqdm import tqdm
+
+from prosodic.imports import (
+    Language,
+    Word,
+    disable_caching,
+    get_espeak_env,
+    get_sylls_ll,
+    set_espeak_env,
+    sylls_ipa_l_has_stress,
+    sylls_ipa_l_is_unstressed,
+    sylls_ipa_ll_has_ambig_stress,
+    sylls_ipa_ll_has_stress,
+    sylls_ipa_ll_has_unstress,
+    unstress_sylls_ipa_l,
+)
+from prosodic.langs.finnish import FinnishLanguage
 import tempfile
 disable_caching()
 

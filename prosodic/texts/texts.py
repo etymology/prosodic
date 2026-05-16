@@ -1,7 +1,26 @@
-from ..imports import *
-from ..words import WordTokenList, WordToken
-from .syll_df import build_syll_df
+import os
+from functools import lru_cache as cache, cached_property
+from typing import Any, Dict, Literal, Optional
+
+import numpy as np
+import pandas as pd
+from hashstash import encode_hash, progress_bar, serialize
+from langdetect import detect as detect_lang
+
+from ..ents import Entity, EntityList
+from ..imports import (
+    DEFAULT_COMBINE_BY,
+    DEFAULT_LANG,
+    DEFAULT_SYNTAX,
+    DEFAULT_SYNTAX_MODEL,
+    PATH_HOME_DATA,
+    RHYME_MAX_DIST,
+)
+from ..utils import clean_text, get_txt, hashstr
+from ..words import WordToken, WordTokenList
+from ..words.tokenizers import tokenize_sentwords_iter
 from .phrasal_stress import add_phrasal_stress
+from .syll_df import build_syll_df
 
 NUMBUILT = 0
 PARSED_CACHE_DIR = os.path.join(PATH_HOME_DATA, "parsed")

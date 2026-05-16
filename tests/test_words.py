@@ -1,5 +1,5 @@
 import os,sys; sys.path.append(os.path.dirname(os.path.dirname(__file__)))
-from prosodic.imports import *
+from prosodic.imports import TextModel, disable_caching
 from pandas.testing import assert_frame_equal
 disable_caching()
 def test_WordFormList():

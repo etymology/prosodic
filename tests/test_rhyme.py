@@ -1,6 +1,6 @@
 from pprint import pprint
 import pytest
-from prosodic.imports import *
+from prosodic.imports import Line, TextModel
 
 @pytest.fixture
 def sample_text():

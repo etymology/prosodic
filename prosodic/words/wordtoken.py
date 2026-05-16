@@ -1,4 +1,8 @@
-from . import *
+from typing import List, Optional
+
+from ..ents import Entity
+from ..imports import DEFAULT_LANG
+from .wordtype import WordType
 
 
 class WordToken(Entity):

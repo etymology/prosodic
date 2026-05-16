@@ -1,6 +1,10 @@
-from ..imports import *
-from ..lib.metricaltree.deptree import *
-from ..lib.metricaltree.metricaltree import *
+import numpy as np
+import pandas as pd
+from nltk import Tree
+
+from ..lib.metricaltree.deptree import DependencyTree
+from ..lib.metricaltree.metricaltree import MetricalTree
+from ..utils import nicedict, niceindex
 
 STRESS_STRS = set("`'")
 ALLOW_AMBIG_MTREE = False

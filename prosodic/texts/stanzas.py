@@ -1,9 +1,12 @@
-from ..imports import *
-from .texts import TextModel
-from .lines import Line
-from typing import List, Optional, Any
+from typing import Any, Dict, List, Optional
 
+import pandas as pd
+
+from ..ents import EntityList
+from ..imports import RHYME_MAX_DIST
 from ..words import WordTokenList
+from .lines import Line
+from .texts import TextModel
 
 class Stanza(WordTokenList):
     """

@@ -1,7 +1,20 @@
 import os
 import sys
 sys.path.append(os.path.dirname(os.path.dirname(__file__)))
-from prosodic.imports import *
+from prosodic.imports import (
+    Entity,
+    LineList,
+    Parse,
+    PhonemeList,
+    StanzaList,
+    SyllableList,
+    TextModel,
+    WordFormList,
+    WordTokenList,
+    WordTypeList,
+    disable_caching,
+    sonnet,
+)
 disable_caching()
 import pytest
 

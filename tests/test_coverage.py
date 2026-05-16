@@ -1,7 +1,20 @@
 """Tests to improve coverage of Parse, ParseList, Entity, WordTokenList, Lines, and Stanzas."""
 import os, sys
 sys.path.append(os.path.dirname(os.path.dirname(__file__)))
-from prosodic.imports import *
+from collections import Counter
+
+import pandas as pd
+from multiset import Multiset
+
+from prosodic.imports import (
+    Entity,
+    LineList,
+    ParseList,
+    StanzaList,
+    TextModel,
+    disable_caching,
+)
+from prosodic.parsing.utils import Bounding
 disable_caching()
 
 # Shared fixtures

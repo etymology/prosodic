@@ -1,4 +1,9 @@
-from . import *
+from functools import lru_cache as cache
+from typing import Any, List, Optional
+
+from ..ents import Entity, EntityList
+from ..utils import get_syll_ipa_stress
+from .phonemes import Phoneme, PhonemeList
 
 _ipa_phone_cache = {}
 

@@ -5,9 +5,12 @@ One row per syllable, with all features needed by the vectorized parser.
 """
 
 import numpy as np
-from ..imports import *
-from ..words.syllables import _parse_ipa_cached
+import pandas as pd
+
+from ..imports import DEFAULT_LANG
+from ..utils import get_syll_ipa_stress
 from ..words.phonemes import get_phoneme_feats
+from ..words.syllables import _parse_ipa_cached
 
 
 def _phone_is_vowel(phone_txt):

@@ -1,4 +1,7 @@
-from ..imports import *
+from functools import lru_cache as cache
+from typing import Iterator, List, Optional
+
+from ..imports import METER_MAX_S, METER_MAX_W
 
 class Bounding:
     """

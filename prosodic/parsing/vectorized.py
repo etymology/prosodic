@@ -1,10 +1,13 @@
 """Vectorized metrical parser using numpy for batch constraint evaluation."""
 
 import time
-import numpy as np
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import contextmanager
-from ..imports import *
+
+import numpy as np
+from hashstash import log
+
+from ..imports import MAX_SYLL_IN_PARSE_UNIT
 
 
 # Target peak bytes per (chunk_size, S, N, C) int8 allocation in
@@ -194,42 +197,42 @@ def parse_batch_from_df(syll_df, meter, line_col='line_num', timings=None):
         ambig_lines = [ln for ln in line_nums if line_data[ln][2]]
         constraint_index = None
 
-        # batch simple lines, chunked: avoid materialising one (L, S, N, C) int8
-        # tensor for the whole nsylls group — for long lines (S ≈ 8000+) that
-        # single allocation can be hundreds of MB. After each chunk the local
-        # tensor goes out of scope; LazyParseList holds copies (not views) so
-        # the buffer is actually reclaimed.
+        # Batch simple lines, chunked: avoid materialising one (L, S, C) int8
+        # tensor for the whole nsylls group. With sum-over-N folded into
+        # constraint eval (evaluate_constraints_batch_sums), the chunked tensor
+        # is now N× smaller than before, so chunks can be larger — but we still
+        # chunk for graceful behaviour on very large corpora.
         if simple_lines:
-            chunk_size = _pick_chunk_size(meter_vals.shape[0], meter_vals.shape[1],
+            chunk_size = _pick_chunk_size(meter_vals.shape[0], 1,
                                           len(constraint_names))
             for cstart in range(0, len(simple_lines), chunk_size):
                 chunk = simple_lines[cstart:cstart + chunk_size]
                 feats_list = [line_data[ln][0] for ln in chunk]
                 with _time_into(timings, "constraint_eval"):
-                    chunk_viols_4d, ci = evaluate_constraints_batch(
+                    chunk_viol_sums, ci = evaluate_constraints_batch_sums(
                         feats_list, meter_vals, position_ids, position_sizes, constraint_names
                     )
                 if constraint_index is None:
                     constraint_index = ci
-                # chunk_viols_4d is (L_c, S, N, C) — sum over N for bounding
+                # chunk_viol_sums is (L_c, S, C) — feed straight into bounding
                 with _time_into(timings, "bounding"):
-                    chunk_viol_sums = chunk_viols_4d.sum(axis=2)  # (L_c, S, C)
                     chunk_unbounded = compute_bounding_batch(chunk_viol_sums)
 
                 with _time_into(timings, "parselist_build"):
                     for i, ln in enumerate(chunk):
                         pl = LazyParseList(
-                            None, meter, scansions, chunk_viols_4d[i], constraint_index,
+                            None, meter, scansions, chunk_viol_sums[i], constraint_index,
                             chunk_unbounded[i], line_data[ln][1], parse_unit=meter.parse_unit,
                             syll_row_idx=line_data[ln][3],
                             meter_vals=meter_vals, position_ids=position_ids,
                             position_sizes=position_sizes,
+                            features=feats_list[i],
                         )
                         pl._unit_num = int(ln)
                         results[ln] = pl
                 # explicit drop so the next iteration starts with the chunk
                 # tensor freed (CPython refcounts handle it, but be defensive).
-                del chunk_viols_4d, chunk_viol_sums, chunk_unbounded, feats_list
+                del chunk_viol_sums, chunk_unbounded, feats_list
 
         # handle ambiguous lines: batch constraint eval, then batch bounding
         if ambig_lines:
@@ -268,14 +271,13 @@ def parse_batch_from_df(syll_df, meter, line_col='line_num', timings=None):
             ambig_unbounded = {}
             if same_feats_list:
                 with _time_into(timings, "constraint_eval"):
-                    ambig_viols_4d, ci = evaluate_constraints_batch(
+                    ambig_viol_sums, ci = evaluate_constraints_batch_sums(
                         same_feats_list, meter_vals, position_ids, position_sizes, constraint_names
                     )
                 if constraint_index is None:
                     constraint_index = ci
-                same_nsylls_viols = [ambig_viols_4d[i] for i in range(len(same_feats_list))]
+                same_nsylls_viols = [ambig_viol_sums[i] for i in range(len(same_feats_list))]
                 with _time_into(timings, "bounding"):
-                    ambig_viol_sums = ambig_viols_4d.sum(axis=2)  # (L, S, C)
                     ambig_masks = compute_bounding_batch(ambig_viol_sums)
                 for i in range(len(same_feats_list)):
                     ambig_unbounded[i] = ambig_masks[i]
@@ -296,32 +298,35 @@ def parse_batch_from_df(syll_df, meter, line_col='line_num', timings=None):
                     wmv, wpi, wps = encode_scansions(wscans, dns)
                 d_feats = [item[3] for item in items]
                 with _time_into(timings, "constraint_eval"):
-                    d_viols_4d, ci2 = evaluate_constraints_batch(
+                    d_viol_sums, ci2 = evaluate_constraints_batch_sums(
                         d_feats, wmv, wpi, wps, constraint_names
                     )
                 with _time_into(timings, "bounding"):
-                    d_viol_sums = d_viols_4d.sum(axis=2)
                     d_masks = compute_bounding_batch(d_viol_sums)
                 for i, item in enumerate(items):
-                    diff_results[id(item)] = (d_viols_4d[i], d_masks[i], wscans,
-                                              wmv, wpi, wps)
+                    # also carry the per-form feature dict — needed when this
+                    # variant wins ambig_pick (LazyParseList needs features for
+                    # lazy (N, C) reconstruction).
+                    diff_results[id(item)] = (d_viol_sums[i], d_masks[i], wscans,
+                                              wmv, wpi, wps, item[3])
 
             with _time_into(timings, "ambig_pick"):
                 # Phase 4: pick best form per ambig line
-                # ln -> [(viols, unbounded, scansions, rows, mv, pi, ps)]
+                # ln -> [(viol_sums, unbounded, scansions, rows, mv, pi, ps, features)]
                 line_candidates = defaultdict(list)
 
                 for i, (ln, fi, rows) in enumerate(same_nsylls_meta):
                     line_candidates[ln].append((
                         same_nsylls_viols[i], ambig_unbounded[i], scansions, rows,
                         meter_vals, position_ids, position_sizes,
+                        same_feats_list[i],
                     ))
 
                 for item in diff_nsylls_items:
                     ln, fi, rows, feats, wnsylls = item
                     if id(item) in diff_results:
-                        v, unb, ws, mv, pi_, ps = diff_results[id(item)]
-                        line_candidates[ln].append((v, unb, ws, rows, mv, pi_, ps))
+                        v, unb, ws, mv, pi_, ps, df_feats = diff_results[id(item)]
+                        line_candidates[ln].append((v, unb, ws, rows, mv, pi_, ps, df_feats))
 
                 constraint_weights = meter.constraints
                 weight_arr = np.array([constraint_weights.get(c, 1) for c in constraint_names])
@@ -330,11 +335,12 @@ def parse_batch_from_df(syll_df, meter, line_col='line_num', timings=None):
                     candidates = line_candidates.get(ln, [])
                     best_result = None
                     best_score = float('inf')
-                    for viols, unbounded_mask, cand_scansions, rows, mv, pi_, ps in candidates:
+                    for viol_sums_SC, unbounded_mask, cand_scansions, rows, mv, pi_, ps, cand_feats in candidates:
                         unb_idx = np.where(unbounded_mask)[0]
                         if len(unb_idx) == 0:
                             continue
-                        scores = (viols.sum(axis=1) * weight_arr[None, :]).sum(axis=1)
+                        # viol_sums_SC is already (S, C) — no inner sum needed
+                        scores = (viol_sums_SC.astype(np.int32) * weight_arr[None, :]).sum(axis=1)
                         unb_scores = scores[unb_idx]
                         ms = float(unb_scores.min())
                         if ms < best_score:
@@ -347,10 +353,11 @@ def parse_batch_from_df(syll_df, meter, line_col='line_num', timings=None):
                             ]
                             ci_use = constraint_index if constraint_index is not None else {c: i for i, c in enumerate(constraint_names)}
                             best_result = LazyParseList(
-                                None, meter, cand_scansions, viols, ci_use,
+                                None, meter, cand_scansions, viol_sums_SC, ci_use,
                                 unbounded_mask, sylls, parse_unit=meter.parse_unit,
                                 syll_row_idx=rows,
                                 meter_vals=mv, position_ids=pi_, position_sizes=ps,
+                                features=cand_feats,
                             )
                     pl = best_result if best_result else ParseList([], parse_unit=meter.parse_unit)
                     pl._unit_num = int(ln)
@@ -465,26 +472,22 @@ def parse_batch(parse_units, meter, syll_df=None):
             else:
                 simple_lines.append(item)
 
-        # batch simple lines: evaluate constraints, then batch bounding on GPU
+        # Batch simple lines via sums-direct evaluation (avoids the (L, S, N, C)
+        # intermediate; LazyParseList lazily reconstitutes per-syllable detail
+        # if a downstream consumer needs _all_viols).
         if simple_lines:
-            all_viols = []
-            constraint_index = None
-            for idx, wt, feats, sylls in simple_lines:
-                viols, ci = evaluate_constraints(
-                    feats, meter_vals, position_ids, position_sizes, constraint_names
-                )
-                all_viols.append(viols)
-                if constraint_index is None:
-                    constraint_index = ci
-
-            # batch bounding
-            all_viol_sums = np.stack([v.sum(axis=1) for v in all_viols])  # (L, S, C)
+            feats_list = [feats for _, _, feats, _ in simple_lines]
+            all_viol_sums, constraint_index = evaluate_constraints_batch_sums(
+                feats_list, meter_vals, position_ids, position_sizes, constraint_names
+            )
             unbounded_masks = compute_bounding_batch(all_viol_sums)  # (L, S)
 
             for i, (idx, wt, feats, sylls) in enumerate(simple_lines):
                 pl = LazyParseList(
-                    wt, meter, scansions, all_viols[i], constraint_index,
+                    wt, meter, scansions, all_viol_sums[i], constraint_index,
                     unbounded_masks[i], sylls, parse_unit=meter.parse_unit,
+                    meter_vals=meter_vals, position_ids=position_ids,
+                    position_sizes=position_sizes, features=feats,
                 )
                 results[idx] = (wt, pl)
 
@@ -502,14 +505,17 @@ def parse_batch(parse_units, meter, syll_df=None):
                     wmv, wpi, wps = encode_scansions(wscans, wnsylls)
                 else:
                     wscans, wmv, wpi, wps = scansions, meter_vals, position_ids, position_sizes
-                wviols, wci = evaluate_constraints(
-                    wfeats, wmv, wpi, wps, constraint_names
+                w_viol_sums_LSC, wci = evaluate_constraints_batch_sums(
+                    [wfeats], wmv, wpi, wps, constraint_names
                 )
-                wunb = compute_bounding(wviols, wci)
+                w_viol_sums = w_viol_sums_LSC[0]  # (S, C)
+                wunb = _bound_viol_sums(w_viol_sums)
                 wsylls = wfeats["sylls"]
                 wpl = LazyParseList(
-                    wtl, meter, wscans, wviols, wci, wunb, wsylls,
+                    wtl, meter, wscans, w_viol_sums, wci, wunb, wsylls,
                     parse_unit=meter.parse_unit,
+                    meter_vals=wmv, position_ids=wpi, position_sizes=wps,
+                    features=wfeats,
                 )
                 if wpl._scores.size > 0:
                     ms = float(wpl._scores.min())
@@ -843,6 +849,82 @@ def evaluate_constraints_batch(features_list, meter_vals, position_ids, position
     return all_viols, constraint_index
 
 
+def evaluate_constraints_batch_sums(features_list, meter_vals, position_ids, position_sizes, constraint_names):
+    """Like :func:`evaluate_constraints_batch` but returns (L, S, C) sums-over-N.
+
+    Folds the sum-over-N reduction into the constraint loop so the (L, S, N, C)
+    intermediate is never materialised. Saves N× peak memory during eval, which
+    matters when lines are long (N=18, S≈8362 → ~900 KB per line otherwise).
+
+    Returns:
+        viol_sums: (L, S, C) int8 — total per-constraint violations per scansion
+        constraint_index: dict
+    """
+    from .constraint_utils import get_all_constraints
+
+    S, N = meter_vals.shape
+    L = len(features_list)
+    C = len(constraint_names)
+    constraint_index = {name: i for i, name in enumerate(constraint_names)}
+
+    stressed = np.stack([f["stressed"] for f in features_list])
+    heavy = np.stack([f["heavy"] for f in features_list])
+    strong = np.stack([f["strong"] for f in features_list])
+    weak = np.stack([f["weak"] for f in features_list])
+    word_ids = np.stack([f["word_ids"] for f in features_list])
+    func_word = np.stack([f["func_word"] for f in features_list])
+    phrasal_stress = np.stack([f["phrasal_stress"] for f in features_list])
+    has_phrasal = bool(np.any(phrasal_stress != 0))
+
+    viol_sums = np.zeros((L, S, C), dtype=np.int8)
+
+    features = {
+        "stressed": stressed[:, None, :],
+        "heavy": heavy[:, None, :],
+        "strong": strong[:, None, :],
+        "weak": weak[:, None, :],
+        "func_word": func_word[:, None, :],
+        "word_ids": word_ids[:, None, :],
+        "phrasal_stress": phrasal_stress[:, None, :],
+        "has_phrasal": has_phrasal,
+        "word_ids_raw": word_ids,
+        "is_strong_pos": meter_vals[None, :, :],
+        "is_weak_pos": ~meter_vals[None, :, :],
+        "position_ids": position_ids,
+        "position_sizes": position_sizes,
+        "L": L, "S": S, "N": N,
+    }
+
+    all_constraints = get_all_constraints()
+
+    for cname in constraint_names:
+        ci = constraint_index[cname]
+        cfunc = all_constraints.get(cname)
+
+        if cfunc is not None and cfunc.vectorized is not None:
+            # vectorized lambda returns (L, S, N) int8 — sum over N immediately
+            result_LSN = cfunc.vectorized(features)
+            # downcast accumulator to int16 then back to int8 (max sum ≤ N=18, safe)
+            viol_sums[:, :, ci] = result_LSN.sum(axis=2, dtype=np.int16).astype(np.int8)
+        elif cname in ("unres_within", "unres_across"):
+            for li in range(L):
+                feats_i = features_list[li]
+                wi = feats_i["word_ids"][None, :]
+                hi = feats_i["heavy"][None, :]
+                si = feats_i["stressed"][None, :]
+                fi = feats_i["func_word"][None, :]
+                if cname == "unres_within":
+                    viol_sums[li, :, ci] = _eval_unres_within_sums(
+                        position_ids, position_sizes, wi, hi, si, S, N
+                    )
+                else:
+                    viol_sums[li, :, ci] = _eval_unres_across_sums(
+                        position_ids, position_sizes, wi, fi, meter_vals, S, N
+                    )
+
+    return viol_sums, constraint_index
+
+
 def _eval_unres_within(viols, ci, position_ids, position_sizes, word_ids, heavy, stressed, S, N):
     """Evaluate unres_within constraint for all scansions."""
     if N < 2:
@@ -865,6 +947,33 @@ def _eval_unres_within(viols, ci, position_ids, position_sizes, word_ids, heavy,
         prev_stressed = stressed[0, j - 1]  # scalar
         if prev_heavy or not prev_stressed:
             viols[:, j, ci] |= in_position.astype(np.int8)
+
+
+def _eval_unres_within_sums(position_ids, position_sizes, word_ids, heavy, stressed, S, N):
+    """Sum-over-N variant of :func:`_eval_unres_within`. Returns (S,) int8.
+
+    Equivalent to summing the per-syllable violations the (S, N)-writing version
+    would produce, without ever allocating the N axis. Each j contributes
+    ``in_position`` (S,) bool to the total at most once (the writer used `|=`,
+    not `+=`, but since each j writes to a distinct N-column its contribution
+    to the sum-over-N is the same as adding).
+    """
+    out = np.zeros(S, dtype=np.int8)
+    if N < 2:
+        return out
+    for j in range(1, N):
+        if word_ids[0, j] != word_ids[0, j - 1]:
+            continue
+        same_pos = position_ids[:, j] == position_ids[:, j - 1]
+        multi_syll = position_sizes[:, j] >= 2
+        in_position = same_pos & multi_syll
+        if not in_position.any():
+            continue
+        prev_heavy = heavy[0, j - 1]
+        prev_stressed = stressed[0, j - 1]
+        if prev_heavy or not prev_stressed:
+            out += in_position.astype(np.int8)
+    return out
 
 
 def _eval_unres_across(viols, ci, position_ids, position_sizes, word_ids, func_word, is_strong_pos, S, N):
@@ -896,6 +1005,31 @@ def _eval_unres_across(viols, ci, position_ids, position_sizes, word_ids, func_w
             violation = in_position
 
         viols[:, j, ci] |= violation.astype(np.int8)
+
+
+def _eval_unres_across_sums(position_ids, position_sizes, word_ids, func_word, is_strong_pos, S, N):
+    """Sum-over-N variant of :func:`_eval_unres_across`. Returns (S,) int8."""
+    out = np.zeros(S, dtype=np.int8)
+    if N < 2:
+        return out
+    for j in range(1, N):
+        if word_ids[0, j] == word_ids[0, j - 1]:
+            continue
+        same_pos = position_ids[:, j] == position_ids[:, j - 1]
+        multi_syll = position_sizes[:, j] >= 2
+        in_position = same_pos & multi_syll
+        if not in_position.any():
+            continue
+        prev_func = func_word[0, j - 1]
+        curr_func = func_word[0, j]
+        if is_strong_pos.ndim > 0:
+            strong_viol = is_strong_pos[:, j]
+            not_both_func = not (prev_func and curr_func)
+            violation = in_position & (strong_viol | not_both_func)
+        else:
+            violation = in_position
+        out += violation.astype(np.int8)
+    return out
 
 
 def _get_torch_device():
@@ -1042,14 +1176,42 @@ def _dedup_and_bound(viol_sums):
 
     Many lines in a corpus produce identical (S, C) violation matrices; we
     pay the O(S²·C) pairwise cost once per unique row instead of once per line.
+
+    Dedup uses bytes-hashing rather than ``np.unique(axis=0)``: the latter
+    performs a lex sort over the (L, S·C) view, which is O(L·S·C·log L) and
+    is dominated by S — for S≈8362 it runs ~75ms even when L=1, swamping the
+    bounding cost it is supposed to amortize. Bytes-hashing is ~30000× faster
+    for L=1 and ~2000× faster for L=5.
     """
     L, S, C = viol_sums.shape
     if L == 0:
         return np.zeros((0, S), dtype=bool)
-    flat = viol_sums.reshape(L, S * C)
-    unique_flat, inverse = np.unique(flat, axis=0, return_inverse=True)
-    inverse = inverse.reshape(L)  # numpy >=2 returns (L, 1); flatten
-    unique_vs = unique_flat.reshape(unique_flat.shape[0], S, C)
+    if L == 1:
+        # nothing to dedup; bytes-hashing is fast but skip the round-trip
+        return _pairwise_bounded(viol_sums)
+
+    # ensure C-contiguous for stable tobytes() across slices
+    if not viol_sums.flags["C_CONTIGUOUS"]:
+        viol_sums = np.ascontiguousarray(viol_sums)
+    row_nbytes = S * C * viol_sums.dtype.itemsize
+    buf = viol_sums.tobytes()
+    seen = {}
+    inverse = np.empty(L, dtype=np.intp)
+    unique_indices = []
+    for i in range(L):
+        key = buf[i * row_nbytes:(i + 1) * row_nbytes]
+        idx = seen.get(key)
+        if idx is None:
+            idx = len(unique_indices)
+            seen[key] = idx
+            unique_indices.append(i)
+        inverse[i] = idx
+
+    if len(unique_indices) == L:
+        # no duplicates — skip the gather, bound viol_sums in place
+        return _pairwise_bounded(viol_sums)
+
+    unique_vs = viol_sums[unique_indices]
     unique_result = _pairwise_bounded(unique_vs)
     return unique_result[inverse]
 
@@ -1146,31 +1308,48 @@ class LazyParseList:
     only built when accessed (e.g., via best_parse, iteration, or indexing).
     """
 
-    def __init__(self, wordtokens, meter, scansions, viols, constraint_index,
+    def __init__(self, wordtokens, meter, scansions, viol_sums, constraint_index,
                  unbounded_mask, sylls, parse_unit="line", syll_row_idx=None,
-                 meter_vals=None, position_ids=None, position_sizes=None):
+                 meter_vals=None, position_ids=None, position_sizes=None,
+                 features=None):
+        """
+        Args:
+            viol_sums: (S, C) int8 — sum-over-N of per-syllable violations.
+                Sufficient for scoring and bounding; the full (S, N, C) is
+                only materialised on demand via the ``_all_viols`` property.
+            features: optional dict of per-line (N,) feature arrays (stressed,
+                heavy, strong, weak, word_ids, func_word, phrasal_stress).
+                Required for lazy ``_all_viols`` reconstruction and for
+                per-scansion ``(N, C)`` evaluation during Parse construction.
+                If omitted, ``_all_viols`` access raises and Parse construction
+                falls back to all-zero slot violations (legacy callers without
+                features only need best_parse meter strings).
+        """
         self.wordtokens = wordtokens
         self.meter = meter
         self.parse_unit = parse_unit
         self.parent = wordtokens
 
-        # store ALL scansions with their bounded status. The viols/mask come in
-        # as views into the per-nsylls (L, S, N, C) batch tensor; copy them so
-        # the parent buffer can be reclaimed after the batch is built (otherwise
-        # one live LazyParseList pins the entire group's tensor — multi-GB on
-        # large corpora).
+        # Store ALL scansions with their bounded status. We store only the
+        # (S, C) sums — N× smaller than the old (S, N, C) — and reconstitute
+        # per-syllable violations on demand. The viol_sums/mask come in as
+        # views into the per-nsylls (L, S, C) batch tensor; copy them so the
+        # parent buffer can be reclaimed after the batch is built.
         self._all_scansions = scansions if isinstance(scansions, list) else list(scansions)
-        self._all_viols = np.array(viols, copy=True)  # (S, N, C)
+        self._all_viol_sums = np.array(viol_sums, copy=True)  # (S, C)
         self._unbounded_mask = np.array(unbounded_mask, copy=True)  # (S,) bool
         self._constraint_index = constraint_index
         self._constraint_names = list(constraint_index.keys())
         self._sylls = sylls
         # row indices into the source syll_df for each syll in _sylls (DF path)
         self._syll_row_idx = syll_row_idx
-        # scansion encoding, shape (S, N) each — lazily recomputed if missing
+        # scansion encoding, shape (S, N) each — needed for lazy (N, C) recompute
         self._meter_vals = meter_vals
         self._position_ids = position_ids
         self._position_sizes = position_sizes
+        # per-line features for lazy (N, C) / (S, N, C) recompute
+        self._features = features
+        self._all_viols_cache = None  # populated on first _all_viols access
         self._built_parses = {}  # cache: scansion index -> Parse
         self._best_idx = None
         self._bound_init = True
@@ -1184,20 +1363,73 @@ class LazyParseList:
         zone_weights = getattr(meter, 'zone_weights', None)
 
         if zones is not None and zone_weights is not None:
-            # zone-aware scoring: split (S, N, C) -> (S, C*Z), weight with zone weights
+            # zone-aware scoring needs per-syllable detail to split the N axis;
+            # trigger lazy (S, N, C) build. Zone scoring is a learned-MaxEnt
+            # path, not the common best-parse path — paying the build is fine.
             from .maxent import zone_split, make_zone_names
-            zone_viols = zone_split(viols, zones)  # (S, C*Z)
-            zone_names = make_zone_names(self._constraint_names, viols.shape[1], zones)
+            viols_SNC = self._all_viols  # property — lazy build
+            zone_viols = zone_split(viols_SNC, zones)  # (S, C*Z)
+            zone_names = make_zone_names(self._constraint_names, viols_SNC.shape[1], zones)
             weights = np.array([zone_weights.get(c, 1) for c in zone_names])
             self._all_scores = (zone_viols * weights[None, :]).sum(axis=1)  # (S,)
         else:
             constraint_weights = meter.constraints
             weights = np.array([constraint_weights.get(c, 1) for c in self._constraint_names])
-            all_viols_sum = viols.sum(axis=1)  # (S, C)
-            self._all_scores = (all_viols_sum * weights[None, :]).sum(axis=1)  # (S,)
+            self._all_scores = (self._all_viol_sums.astype(np.int32) * weights[None, :]).sum(axis=1)
 
         # scores for unbounded only
         self._scores = self._all_scores[self._unbounded_indices]
+
+    @property
+    def _all_viols(self):
+        """Lazy (S, N, C) int8 violation tensor.
+
+        Reconstituted on first access by re-evaluating each constraint on this
+        line's features against every scansion. Cached after first build.
+
+        Consumers that read per-syllable detail (MaxEnt zone splitting,
+        ``text.parsed_df``) trigger the build; consumers that only need
+        best_parse never pay the memory cost.
+        """
+        if self._all_viols_cache is not None:
+            return self._all_viols_cache
+        if self._features is None or self._meter_vals is None:
+            raise AttributeError(
+                "LazyParseList constructed without features/scansion encoding; "
+                "cannot reconstitute (S, N, C) violations. This indicates an "
+                "older construction path — pass features=... to the constructor."
+            )
+        viols, _ = evaluate_constraints(
+            self._features, self._meter_vals, self._position_ids,
+            self._position_sizes, self._constraint_names,
+        )
+        self._all_viols_cache = viols  # (S, N, C)
+        return viols
+
+    def _compute_parse_viols_NC(self, idx):
+        """Return (N, C) int8 per-syllable violations for scansion ``idx``.
+
+        Cheap when ``_all_viols`` hasn't been materialised yet: runs one
+        single-scansion ``evaluate_constraints`` call (S=1). If the full tensor
+        has been built (e.g. by MaxEnt access), just slices it.
+        """
+        if self._all_viols_cache is not None:
+            return self._all_viols_cache[idx]
+        mv = self._meter_vals
+        pi = self._position_ids
+        ps = self._position_sizes
+        if self._features is None or mv is None or pi is None or ps is None:
+            # legacy: caller built us without features. Return zeros — Parse
+            # objects from this path won't carry per-slot violation detail,
+            # but they still have correct meter_str / score from sums.
+            N = len(self._sylls)
+            C = len(self._constraint_names)
+            return np.zeros((N, C), dtype=np.int8)
+        viols_1NC, _ = evaluate_constraints(
+            self._features, mv[idx:idx + 1], pi[idx:idx + 1], ps[idx:idx + 1],
+            self._constraint_names,
+        )
+        return viols_1NC[0]  # (N, C)
 
     def __len__(self):
         return len(self._all_scansions)
@@ -1319,8 +1551,9 @@ class LazyParseList:
                 p.is_bounded = True
             return p
 
+        viols_NC = self._compute_parse_viols_NC(idx)
         parse = _build_single_parse(
-            idx, self._all_scansions[idx], self._all_viols, self._constraint_index,
+            self._all_scansions[idx], viols_NC, self._constraint_index,
             self._constraint_names, self._sylls, self.wordtokens, self.meter,
             rank=rank,
         )
@@ -1378,9 +1611,14 @@ class LazyParseList:
         return ParseList(self.data, parse_unit=self.parse_unit, parent=self.parent).get_ld(**kwargs)
 
 
-def _build_single_parse(idx, scansion, viols, constraint_index, constraint_names,
+def _build_single_parse(scansion, viols_NC, constraint_index, constraint_names,
                           sylls, wordtokens, meter, rank=None):
-    """Build a single Parse object from numpy data."""
+    """Build a single Parse object from numpy data.
+
+    Args:
+        viols_NC: (N, C) int8 per-syllable per-constraint violations for the
+            chosen scansion. Caller is responsible for slicing/recomputing.
+    """
     from .parses import Parse
     from .positions import ParsePosition, ParsePositionList
     from .slots import ParseSlot
@@ -1435,7 +1673,7 @@ def _build_single_parse(idx, scansion, viols, constraint_index, constraint_names
             for cname in constraint_names:
                 if cname in line_scope_names:
                     continue
-                v = int(viols[idx, syll_idx, constraint_index[cname]])
+                v = int(viols_NC[syll_idx, constraint_index[cname]])
                 if v:
                     slot_viold[cname] = v
             slot.viold = slot_viold
@@ -1498,11 +1736,17 @@ def _build_single_parse(idx, scansion, viols, constraint_index, constraint_names
     return parse
 
 
-def build_parses(wordtokens, meter, scansions, viols, constraint_index, unbounded_mask):
+def build_parses(wordtokens, meter, scansions, viol_sums, constraint_index,
+                 unbounded_mask, features=None, meter_vals=None,
+                 position_ids=None, position_sizes=None):
     """Build a LazyParseList from vectorized results.
 
     Returns a lazy wrapper that defers Parse object construction until
     accessed. Only best_parse triggers construction of a single Parse.
+
+    Pass ``features`` (+ scansion encoding) so the returned LazyParseList can
+    lazily reconstitute per-syllable violations. Without them, ``_all_viols``
+    access raises and built Parse objects carry empty per-slot violation dicts.
     """
     sylls = []
     for wt in wordtokens:
@@ -1513,6 +1757,8 @@ def build_parses(wordtokens, meter, scansions, viols, constraint_index, unbounde
             sylls.append(syll)
 
     return LazyParseList(
-        wordtokens, meter, scansions, viols, constraint_index,
+        wordtokens, meter, scansions, viol_sums, constraint_index,
         unbounded_mask, sylls, parse_unit=meter.parse_unit,
+        features=features, meter_vals=meter_vals,
+        position_ids=position_ids, position_sizes=position_sizes,
     )

@@ -1,4 +1,12 @@
-from ..imports import *
+import json
+from functools import lru_cache as cache
+from typing import Any, Dict, List, Optional
+
+import panphon
+
+from ..ents import Entity, EntityList
+from ..imports import PATH_PHONS
+from ..utils import group_ents
 
 RHYME_FEATS = {
     # vowels

@@ -1,4 +1,11 @@
-from ..imports import *
+import os
+from functools import lru_cache as cache, cached_property
+from typing import Dict, List, Tuple
+
+from hashstash import log
+
+from ..imports import DEFAULT_LANG, ESPEAK_PATHS, PATH_HOME_DATA
+from ..utils import format_syll_ipa_str, get_syll_ipa_stress
 
 
 # Normalize IPA symbols that panphon's ipa_segs drops or mis-segments.

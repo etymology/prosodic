@@ -1,10 +1,9 @@
-from ..imports import *
-from .constraints import *
+from . import constraints as _constraints_module
 
 
 def get_all_constraints():
     return {
-        name: obj for name, obj in globals().items()
+        name: obj for name, obj in vars(_constraints_module).items()
         if callable(obj) and hasattr(obj, 'scope')
     }
 

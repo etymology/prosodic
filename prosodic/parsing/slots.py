@@ -1,4 +1,7 @@
-from ..imports import *
+from functools import cached_property
+from typing import Any, Dict, List, Optional, Set
+
+from ..ents import Entity, EntityList
 
 
 class ParseSlot(Entity):

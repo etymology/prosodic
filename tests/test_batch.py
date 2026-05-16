@@ -8,7 +8,7 @@ import pytest
 
 sys.path.append(os.path.dirname(os.path.dirname(__file__)))
 import prosodic
-from prosodic.imports import *
+from prosodic.imports import disable_caching
 
 disable_caching()
 

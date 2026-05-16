@@ -1,4 +1,13 @@
-from ..imports import *
+from collections import defaultdict
+from functools import lru_cache as cache
+from typing import Any, Dict, Optional
+
+import numpy as np
+import pandas as pd
+
+from ..ents import EntityList
+from ..imports import HTML_CSS, RHYME_MAX_DIST
+from ..utils import get_initial_whitespace, to_html
 from ..words.wordtokenlist import WordTokenList
 
 class Line(WordTokenList):
